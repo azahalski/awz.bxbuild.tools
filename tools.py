@@ -48,7 +48,7 @@ def get_files(file_path, copy_dir):
             shutil.copyfile(os.path.join(file_path, name), os.path.join(copy_dir, name))
             if os.path.join('lang', 'ru') in os.path.join(file_path, name) or 'description.ru' in name:
                 res = check_encoding(os.path.join(copy_dir, name))
-                if res['charset'] != 'utf-8':
+                if res['charset'] not in ('utf-8', 'ascii'):
                     raise Exception('incorrect charset: ' + res['charset'] + ' from file ' + res['path'])
                 else:
                     encode_bx(os.path.join(copy_dir, name), original_file=os.path.join(file_path, name))
