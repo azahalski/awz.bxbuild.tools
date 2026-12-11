@@ -7,6 +7,9 @@ import re
 import json
 import subprocess
 import requests
+import hashlib
+from datetime import datetime
+from urllib.parse import urljoin
 
 
 def add_zip(arch, add_folder, mode, root_zip_folder=''):
@@ -173,6 +176,205 @@ def split_path(path, dirs=()):
     return split_path(temp_dir[0], temp_dir[1:] + dirs)
 
 
+def debug_enabled(options, conf):
+    value = options.get('log', options.get('debug', ''))
+    if not value and isinstance(conf, dict):
+        value = conf.get('debug_log', '')
+    return str(value).lower() in ('1', 'true', 'yes')
+
+
+def debug_save(conf, debug, name, content):
+    """Сохранение HTML-страниц/ответов ЛК маркетплейса для отладки
+    в D:\git\1tools\send_log\<module>\ (вне папки модуля)"""
+    if not debug:
+        return
+    module_dir = os.path.basename(os.path.normpath(conf['module_path']))
+    log_dir = os.path.join(r'D:\git\1tools\send_log', module_dir)
+    if not os.path.isdir(log_dir):
+        os.makedirs(log_dir)
+    ts = datetime.now().strftime('%Y%m%d_%H%M%S')
+    path = os.path.join(log_dir, ts + '_' + name + '.html')
+    with open(path, 'w', encoding='utf-8', errors='ignore') as f:
+        f.write(content)
+    print('log saved', path)
+
+
+def get_media_files(conf, module_page, debug=False):
+    """
+    Сопоставление полей формы карточки модуля с файлами из output_path:
+    icon.* -> input IMAGE; screen1..N -> существующие слоты IMG[<id>] (замена),
+    излишки -> IMG[] (новые скрины), незаполненные старые слоты -> IMG_del[<id>] (удаление).
+    Возвращает (files_dict_for_requests, del_fields_dict).
+    """
+    names = []
+    for tag in re.findall(r'<input[^>]*type="file"[^>]*>', module_page):
+        m = re.search(r'name="([^"]+)"', tag)
+        if m:
+            names.append(m.group(1))
+    output_path = os.path.abspath(conf['output_path'])
+    # отдельная папка для скринов: <output_path>/screens/ (если есть)
+    screens_path = os.path.join(output_path, 'screens')
+    if not os.path.isdir(screens_path):
+        screens_path = output_path
+    exts = ('.png', '.jpg', '.jpeg', '.gif')
+    media = []
+    fields = {}
+    icon_name = next((n for n in names if n == 'IMAGE' or 'icon' in n.lower()), None)
+    # существующие слоты скриншотов IMG[<id>] в порядке следования на странице
+    slot_ids = re.findall(r'name="IMG\[(\d+)\]"\s+size="\d+"\s+type="file"', module_page)
+    if not slot_ids:
+        slot_ids = re.findall(r'name="IMG\[(\d+)\]"', module_page)
+    icon_files = [f for f in os.listdir(output_path)
+                  if f.lower().startswith('icon.') and f.lower().endswith(exts)]
+    screen_files = sorted(f for f in os.listdir(screens_path)
+                          if f.lower().startswith('screen') and f.lower().endswith(exts))
+    if icon_name and icon_files:
+        media.append((icon_name, (icon_files[0], open(os.path.join(output_path, icon_files[0]), 'rb'))))
+    elif icon_files:
+        print('not found icon input in form, skip icon', icon_files[0])
+    if screen_files:
+        if slot_ids:
+            for idx, f in enumerate(screen_files):
+                if idx < len(slot_ids):
+                    # замена существующего скрина
+                    media.append(('IMG[' + slot_ids[idx] + ']', (f, open(os.path.join(screens_path, f), 'rb'))))
+                else:
+                    # новые скрины сверх существующих слотов
+                    media.append(('IMG[]', (f, open(os.path.join(screens_path, f), 'rb'))))
+            # слоты без нового файла — помечаем на удаление
+            for idx in range(len(screen_files), len(slot_ids)):
+                m = re.search(r'name="IMG_del\[' + slot_ids[idx] + r'\]"\s+value="(\d+)"', module_page)
+                if m:
+                    fields['IMG_del[' + slot_ids[idx] + ']'] = m.group(1)
+        else:
+            for f in screen_files:
+                media.append(('IMG[]', (f, open(os.path.join(screens_path, f), 'rb'))))
+    elif slot_ids:
+        print('not found screen files, keep existing screenshots')
+    if debug:
+        print('media files:', [(n, f[0]) for n, f in media],
+              'screen slots:', slot_ids, 'del fields:', fields)
+    return media, fields
+
+
+def sync_screens(conf, module_page, debug=False, force=False):
+    """
+    Синхронизация скриншотов карточки с файлами в <output_path>/screens/.
+    Сравнение по sha256: неизменённые скрины не перезаливаются.
+    Логика:
+      - слот карточки с совпадающим хешем -> не трогаем;
+      - локальный файл без пары на карточке -> новый, в IMG[] (добавление);
+      - слот без совпадающего локального файла -> замена следующим новым файлом,
+        если новых нет - IMG_del (удаление).
+    Возвращает (media, del_fields) как get_media_files.
+    """
+    output_path = os.path.abspath(conf['output_path'])
+    screens_path = os.path.join(output_path, 'screens')
+    if not os.path.isdir(screens_path):
+        screens_path = output_path
+    exts = ('.png', '.jpg', '.jpeg', '.gif')
+    media = []
+    fields = {}
+
+    # текущие скрины карточки: [(slot_id, img_url)]
+    slots = re.findall(
+        r'name="IMG\[(\d+)\]"\s+size="\d+"\s+type="file">.*?src="([^"]+?)"',
+        module_page, re.DOTALL)
+    if not slots:
+        slots = re.findall(r'name="IMG\[(\d+)\]".*?src="([^"]+?)"', module_page, re.DOTALL)
+
+    local_files = sorted(f for f in os.listdir(screens_path)
+                         if f.lower().endswith(exts) and not f.startswith('.'))
+    if not local_files and slots:
+        print('no screen files, keep existing screenshots')
+        return media, fields
+
+    def file_hash(path):
+        with open(path, 'rb') as f:
+            return hashlib.sha256(f.read()).hexdigest()
+
+    local_hashes = {}
+    for f in local_files:
+        local_hashes[f] = file_hash(os.path.join(screens_path, f))
+
+    # хеши картинок карточки (с кешем, чтобы не скачивать каждый раз)
+    cache_path = os.path.join(screens_path, '.screens_state.json')
+    cache = {}
+    if os.path.isfile(cache_path):
+        try:
+            with open(cache_path, 'r') as f:
+                cache = json.load(f)
+        except Exception:
+            cache = {}
+    cache_dirty = False
+    slot_hashes = {}
+    for slot_id, img_url in slots:
+        if img_url in cache:
+            slot_hashes[slot_id] = cache[img_url]
+            continue
+        try:
+            r = requests.get(urljoin('https://partners.1c-bitrix.ru/', img_url), timeout=30)
+            h = hashlib.sha256(r.content).hexdigest()
+            cache[img_url] = h
+            cache_dirty = True
+            slot_hashes[slot_id] = h
+        except Exception as e:
+            print('can\'t download card screenshot', img_url, e)
+            slot_hashes[slot_id] = None
+    if cache_dirty:
+        with open(cache_path, 'w') as f:
+            json.dump(cache, f)
+
+    matched_urls_by_local = {}
+    for f, lh in local_hashes.items():
+        for slot_id, sh in slot_hashes.items():
+            if sh == lh:
+                matched_urls_by_local[f] = slot_id
+                break
+    matched_locals = set(matched_urls_by_local)
+    if debug:
+        unchanged = {s: f for f, s in matched_urls_by_local.items()}
+        print('unchanged slots:', unchanged)
+
+    new_files = [f for f in local_files if f not in matched_locals]
+
+    if len(local_files) == len(slots) and not new_files:
+        if not force:
+            print('screens unchanged, skip upload')
+            return media, fields
+        # принудительная перезагрузка: все слоты заменяются локальными файлами
+        print('force reload all screens')
+        for idx, slot in enumerate(slots):
+            f = local_files[idx]
+            media.append(('IMG[' + slot[0] + ']', (f, open(os.path.join(screens_path, f), 'rb'))))
+            print('replace slot', slot[0], '->', f)
+        if debug:
+            print('media files:', [(n, f[0]) for n, f in media])
+        return media, fields
+
+    matched_slot_ids = set(matched_urls_by_local.values())
+    for slot_id, img_url in slots:
+        if slot_id in matched_slot_ids:
+            continue
+        if slot_hashes.get(slot_id) is None:
+            continue
+        if new_files:
+            f = new_files.pop(0)
+            media.append(('IMG[' + slot_id + ']', (f, open(os.path.join(screens_path, f), 'rb'))))
+            print('replace slot', slot_id, '->', f)
+        else:
+            m = re.search(r'name="IMG_del\[' + slot_id + r'\]"\s+value="(\d+)"', module_page)
+            if m:
+                fields['IMG_del[' + slot_id + ']'] = m.group(1)
+                print('delete slot', slot_id)
+    for f in new_files:
+        media.append(('IMG[]', (f, open(os.path.join(screens_path, f), 'rb'))))
+        print('add new screen', f)
+    if debug:
+        print('media files:', [(n, f[0]) for n, f in media], 'del fields:', fields)
+    return media, fields
+
+
 def parse_success_text(tx):
     result = {
         'success_text': '',
@@ -212,6 +414,9 @@ def send_update(options):
     module_id = module_id.replace('/', '')
     url_start += '?ID=' + module_id
     url += '?ID=' + module_id
+    debug = debug_enabled(options, conf)
+    if debug:
+        print('debug log enabled')
 
     if 'user' in options:
         auth_data = {"login": options["user"], "password": options["password"]}
@@ -240,6 +445,7 @@ def send_update(options):
     # авторизация
     request = session.post(url_start, authFormData)
     module_page = request.text
+    debug_save(conf, debug, 'auth_page', module_page)
     sess_id = re.match(r'.*id="sessid"\svalue="([0-9a-z]+)".*', module_page.replace("\n", ""))
     if not sess_id:
         sess_id = re.match(r'.*bitrix_sessid\'\:\'([0-9a-z]+)\'.*', module_page.replace("\n", ""))
@@ -248,6 +454,12 @@ def send_update(options):
     print('find session id', sess_id.group(1))
     # print(sess_id)
     # print(module_page)
+
+    if 'get_page' in options:
+        # только снять HTML карточки модуля (без каких-либо post-запросов)
+        debug_save(conf, True, 'module_page', module_page)
+        print('module page saved, exit (get_page mode)')
+        return
 
     # архивы сборки
     last_version = get_module_version(conf['module_path'])
@@ -272,6 +484,7 @@ def send_update(options):
         # запрос на добавление версии
         try:
             r = session.post(url, updater_data, files=files)
+            debug_save(conf, debug, 'add_version_response', r.text)
             t_ok_text = parse_success_text(r.text)
             print('send', url, t_ok_text)
         except Exception as e:
@@ -287,6 +500,7 @@ def send_update(options):
         }
         try:
             r = session.post(url_ver, updater_data_ver)
+            debug_save(conf, debug, 'set_stable_response', r.text)
             t_ok_text = parse_success_text(r.text)
             print('send', url_ver, t_ok_text)
         except Exception as e:
@@ -350,6 +564,10 @@ def send_update(options):
         # публикация всегда включена
         fields['publish'] = 'Y'
 
+        # PHP/PostgreSQL-совместимость всегда отмечена активной
+        for _ in ('COMPATIBLE_PHP8', 'COMPATIBLE_PHP82', 'COMPATIBLE_PGSQL'):
+            fields[_] = 'Y'
+
         inp_fields = ('openLineUrl', 'nameRU', 'PRICERU', 'trial_period', 'NEW_NAME_RU', 'LICENSE_NAME', 'NEW_LICENSE_NAME',
                       'MARKETING_NAME', 'DEMO_LINKRU', 'VIDEO_LINKRU', 'googleAnalytics', 'YA_METRIKA_COUNTER', 'P_SORT')
         for _ in inp_fields:
@@ -366,9 +584,25 @@ def send_update(options):
         files = {
             'update': ('.last_version.zip', open(arch_path_full, "rb"))
         }
+        # иконка из output_path; скрины из <output_path>/screens/ —
+        # только новые/изменённые (сравнение по sha256)
+        icon_files = [f for f in os.listdir(os.path.abspath(conf['output_path']))
+                      if f.lower().startswith('icon.') and f.lower().endswith(('.png', '.jpg', '.jpeg', '.gif'))]
+        icon_name = next((n for n in re.findall(r'name="([^"]+)"',
+                           ' '.join(re.findall(r'<input[^>]*type="file"[^>]*>', module_page)))
+                          if n == 'IMAGE' or 'icon' in n.lower()), None)
+        if icon_name and icon_files:
+            files[icon_name] = (icon_files[0], open(os.path.join(conf['output_path'], icon_files[0]), 'rb'))
+        elif icon_files:
+            print('not found icon input in form, skip icon', icon_files[0])
+        media_files, del_fields = sync_screens(conf, module_page, debug=debug)
+        fields.update(del_fields)
+        if media_files:
+            files.update(media_files)
         # запрос на обновление данных решения
         try:
             r = session.post(url_start, fields, files=files)
+            debug_save(conf, debug, 'edit_module_response', r.text)
             t_ok_text = parse_success_text(r.text)
             print('send', url_start, t_ok_text)
         except Exception as e:
@@ -388,6 +622,7 @@ def send_update(options):
             }
 
             r = session.post(url_ver, fields, files=files)
+            debug_save(conf, debug, 'security_journal_response', r.text)
             t_ok_text = parse_success_text(r.text)
             print('send', url_ver, t_ok_text)
         except Exception as e:
